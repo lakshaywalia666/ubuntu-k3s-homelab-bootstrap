@@ -231,7 +231,6 @@ BASE_PACKAGES=(
   avahi-daemon
   snapd
   ansible
-  awscli
   plocate
 )
 
