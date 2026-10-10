@@ -1,0 +1,1239 @@
+<!doctype html><meta charset="utf-8"><title>bootstrap-homelab-k3s.sh</title><style>body{background:#101416;color:#e5e7eb;padding:30px;font:14px/1.7 monospace}pre{white-space:pre-wrap}</style><h1>bootstrap-homelab-k3s.sh</h1><pre>#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# ==========================================================
+# Mr Walia Massive Homelab Bootstrap Script
+# Target: Fresh Ubuntu Server / Ubuntu laptop homelab
+# Includes:
+#   - System update, tools, Docker, K3s, Cockpit
+#   - Static IP + Wi-Fi Netplan
+#   - No sleep on laptop lid close
+#   - Full logging to /var/log/lw-homelab-bootstrap/latest.log
+#   - Optional HDD wipe/format/mount to /srv/storage
+#   - Samba Windows share for /srv/storage
+#   - Portainer, Homepage, Jellyfin, Kavita Docker stack
+#   - Helper commands, aliases, MOTD login banner
+# ==========================================================
+
+# -------------------------
+# User editable variables
+# -------------------------
+HOSTNAME=&quot;${HOSTNAME:-homelabs}&quot;
+TIMEZONE=&quot;${TIMEZONE:-Asia/Kolkata}&quot;
+
+STATIC_IP=&quot;${STATIC_IP:-192.0.2.18/24}&quot;
+GATEWAY_IP=&quot;${GATEWAY_IP:-192.0.2.1}&quot;
+DNS_1=&quot;${DNS_1:-1.1.1.1}&quot;
+DNS_2=&quot;${DNS_2:-8.8.8.8}&quot;
+NODE_IP=&quot;${STATIC_IP%%/*}&quot;
+
+# Wi-Fi support. Ethernet is better, but Wi-Fi is supported.
+WIFI_SSID=&quot;${WIFI_SSID:-}&quot;
+WIFI_PASSWORD=&quot;${WIFI_PASSWORD:-}&quot;
+DISABLE_CLOUD_INIT_NETWORK=&quot;${DISABLE_CLOUD_INIT_NETWORK:-true}&quot;
+
+# Core installs
+INSTALL_BASE_TOOLS=&quot;${INSTALL_BASE_TOOLS:-true}&quot;
+INSTALL_DOCKER=&quot;${INSTALL_DOCKER:-true}&quot;
+INSTALL_K3S=&quot;${INSTALL_K3S:-true}&quot;
+INSTALL_HELM=&quot;${INSTALL_HELM:-true}&quot;
+INSTALL_K9S=&quot;${INSTALL_K9S:-true}&quot;
+INSTALL_COCKPIT=&quot;${INSTALL_COCKPIT:-true}&quot;
+ENABLE_UFW=&quot;${ENABLE_UFW:-true}&quot;
+AUTO_REBOOT=&quot;${AUTO_REBOOT:-true}&quot;
+
+# K3s settings
+K3S_CHANNEL=&quot;${K3S_CHANNEL:-stable}&quot;
+K3S_EXTRA_ARGS=&quot;${K3S_EXTRA_ARGS:---write-kubeconfig-mode=644 --node-ip=${NODE_IP} --advertise-address=${NODE_IP}}&quot;
+
+# Storage/HDD settings
+# SAFE DEFAULT: this script will NOT wipe any disk unless both CONFIGURE_STORAGE=true and WIPE_STORAGE=true.
+CONFIGURE_STORAGE=&quot;${CONFIGURE_STORAGE:-false}&quot;
+WIPE_STORAGE=&quot;${WIPE_STORAGE:-false}&quot;
+STORAGE_DISK=&quot;${STORAGE_DISK:-/dev/sdb}&quot;
+STORAGE_PARTITION=&quot;${STORAGE_PARTITION:-${STORAGE_DISK}1}&quot;
+STORAGE_MOUNT=&quot;${STORAGE_MOUNT:-/srv/storage}&quot;
+STORAGE_LABEL=&quot;${STORAGE_LABEL:-HOMELAB_STORAGE}&quot;
+STORAGE_RESERVED_PERCENT=&quot;${STORAGE_RESERVED_PERCENT:-1}&quot;
+CREATE_STORAGE_FOLDERS=&quot;${CREATE_STORAGE_FOLDERS:-true}&quot;
+
+# Samba settings
+INSTALL_SAMBA=&quot;${INSTALL_SAMBA:-true}&quot;
+SAMBA_SHARE_NAME=&quot;${SAMBA_SHARE_NAME:-HomelabStorage}&quot;
+SAMBA_PASSWORD=&quot;${SAMBA_PASSWORD:-}&quot;
+
+# Docker app stack settings
+INSTALL_PORTAINER=&quot;${INSTALL_PORTAINER:-true}&quot;
+INSTALL_MEDIA_STACK=&quot;${INSTALL_MEDIA_STACK:-true}&quot;
+INSTALL_UPTIME_KUMA=&quot;${INSTALL_UPTIME_KUMA:-false}&quot;
+COMPOSE_ROOT=&quot;${COMPOSE_ROOT:-/opt/homelab/compose}&quot;
+MEDIA_STACK_DIR=&quot;${MEDIA_STACK_DIR:-${COMPOSE_ROOT}/media-stack}&quot;
+
+PORTAINER_PORT=&quot;${PORTAINER_PORT:-9443}&quot;
+HOMEPAGE_PORT=&quot;${HOMEPAGE_PORT:-3001}&quot;
+JELLYFIN_PORT=&quot;${JELLYFIN_PORT:-8096}&quot;
+KAVITA_PORT=&quot;${KAVITA_PORT:-5001}&quot;
+UPTIME_KUMA_PORT=&quot;${UPTIME_KUMA_PORT:-3002}&quot;
+
+# -------------------------
+# Logging setup
+# -------------------------
+LOG_DIR=&quot;/var/log/lw-homelab-bootstrap&quot;
+mkdir -p &quot;${LOG_DIR}&quot;
+LOG_FILE=&quot;${LOG_DIR}/bootstrap-$(date +%Y%m%d-%H%M%S).log&quot;
+ln -sfn &quot;${LOG_FILE}&quot; &quot;${LOG_DIR}/latest.log&quot;
+
+exec &gt; &gt;(tee -a &quot;${LOG_FILE}&quot;) 2&gt;&amp;1
+
+GREEN=&quot;\033[0;32m&quot;
+YELLOW=&quot;\033[1;33m&quot;
+RED=&quot;\033[0;31m&quot;
+BLUE=&quot;\033[0;34m&quot;
+NC=&quot;\033[0m&quot;
+
+log() { echo -e &quot;${GREEN}[INFO $(date &#x27;+%F %T&#x27;)]${NC} $*&quot;; }
+warn() { echo -e &quot;${YELLOW}[WARN $(date &#x27;+%F %T&#x27;)]${NC} $*&quot;; }
+err() { echo -e &quot;${RED}[ERROR $(date &#x27;+%F %T&#x27;)]${NC} $*&quot;; }
+
+section() {
+  echo
+  echo -e &quot;${BLUE}============================================================${NC}&quot;
+  echo -e &quot;${BLUE} $*${NC}&quot;
+  echo -e &quot;${BLUE}============================================================${NC}&quot;
+}
+
+trap &#x27;err &quot;Script failed at line ${LINENO}. Command: ${BASH_COMMAND}&quot;; err &quot;Check log file: ${LOG_FILE}&quot;&#x27; ERR
+
+run() {
+  echo
+  echo -e &quot;${YELLOW}&gt;&gt;&gt; Running:${NC} $*&quot;
+  &quot;$@&quot;
+  echo -e &quot;${GREEN}&lt;&lt;&lt; Done:${NC} $*&quot;
+}
+
+install_if_available() {
+  local pkg=&quot;$1&quot;
+  if apt-cache show &quot;$pkg&quot; &gt;/dev/null 2&gt;&amp;1; then
+    log &quot;Installing package: ${pkg}&quot;
+    DEBIAN_FRONTEND=noninteractive apt-get install -y &quot;$pkg&quot;
+  else
+    warn &quot;Package not available in apt repo, skipping: $pkg&quot;
+  fi
+}
+
+append_line_if_missing() {
+  local line=&quot;$1&quot;
+  local file=&quot;$2&quot;
+  grep -qxF &quot;$line&quot; &quot;$file&quot; 2&gt;/dev/null || echo &quot;$line&quot; &gt;&gt; &quot;$file&quot;
+}
+
+print_system_report() {
+  section &quot;SYSTEM REPORT&quot;
+  echo &quot;Date/time: $(date)&quot;
+  echo &quot;Hostname: $(hostname)&quot;
+  echo &quot;Kernel: $(uname -a)&quot;
+  echo
+  echo &quot;OS release:&quot;
+  cat /etc/os-release || true
+  echo
+  echo &quot;CPU:&quot;
+  lscpu | sed -n &#x27;1,25p&#x27; || true
+  echo
+  echo &quot;Memory:&quot;
+  free -h || true
+  echo
+  echo &quot;Disk usage:&quot;
+  df -h || true
+  echo
+  echo &quot;Block devices:&quot;
+  lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS,MODEL || true
+  echo
+  echo &quot;Network addresses:&quot;
+  ip -br addr || true
+  echo
+  echo &quot;Default route:&quot;
+  ip route show default || true
+  echo
+  echo &quot;Temperatures, if sensors are available:&quot;
+  sensors 2&gt;/dev/null || true
+}
+
+require_root() {
+  if [[ &quot;${EUID}&quot; -ne 0 ]]; then
+    err &quot;Run with sudo: sudo bash bootstrap-homelab-full.sh&quot;
+    exit 1
+  fi
+}
+
+# -------------------------
+# Start
+# -------------------------
+section &quot;STARTING MASSIVE HOMELAB BOOTSTRAP&quot;
+echo &quot;Main log file: ${LOG_FILE}&quot;
+echo &quot;Latest log symlink: ${LOG_DIR}/latest.log&quot;
+echo &quot;Everything shown in terminal is also saved to the log file.&quot;
+
+require_root
+
+ADMIN_USER=&quot;${SUDO_USER:-$(logname 2&gt;/dev/null || echo root)}&quot;
+ADMIN_HOME=&quot;$(getent passwd &quot;${ADMIN_USER}&quot; | cut -d: -f6 || echo /root)&quot;
+ADMIN_UID=&quot;$(id -u &quot;${ADMIN_USER}&quot; 2&gt;/dev/null || echo 1000)&quot;
+ADMIN_GID=&quot;$(id -g &quot;${ADMIN_USER}&quot; 2&gt;/dev/null || echo 1000)&quot;
+
+log &quot;Admin user detected: ${ADMIN_USER}&quot;
+log &quot;Admin home detected: ${ADMIN_HOME}&quot;
+log &quot;Admin UID:GID detected: ${ADMIN_UID}:${ADMIN_GID}&quot;
+
+# -------------------------
+# OS check
+# -------------------------
+section &quot;CHECKING OPERATING SYSTEM&quot;
+source /etc/os-release
+UBUNTU_CODENAME_DETECTED=&quot;${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}&quot;
+log &quot;Detected OS: ${PRETTY_NAME:-unknown}&quot;
+log &quot;Detected codename: ${UBUNTU_CODENAME_DETECTED:-unknown}&quot;
+
+if [[ &quot;${ID:-}&quot; != &quot;ubuntu&quot; ]]; then
+  warn &quot;This script is designed for Ubuntu. Detected ID=${ID:-unknown}. Continuing, but some steps may fail.&quot;
+fi
+
+print_system_report
+
+# -------------------------
+# Hostname/timezone
+# -------------------------
+section &quot;SETTING HOSTNAME AND TIMEZONE&quot;
+run hostnamectl set-hostname &quot;${HOSTNAME}&quot;
+run timedatectl set-timezone &quot;${TIMEZONE}&quot;
+log &quot;Hostname set to: ${HOSTNAME}&quot;
+log &quot;Timezone set to: ${TIMEZONE}&quot;
+
+# -------------------------
+# Apt update/upgrade
+# -------------------------
+section &quot;UPDATING SYSTEM&quot;
+run apt-get update -y
+run env DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
+run apt-get autoremove -y
+run apt-get autoclean -y
+
+# -------------------------
+# Base tools
+# -------------------------
+if [[ &quot;${INSTALL_BASE_TOOLS}&quot; == &quot;true&quot; ]]; then
+  section &quot;INSTALLING BASE DEVOPS AND SERVER TOOLS&quot;
+
+  BASE_PACKAGES=(
+    apt-transport-https
+    ca-certificates
+    curl
+    wget
+    gnupg
+    lsb-release
+    software-properties-common
+    git
+    vim
+    nano
+    htop
+    btop
+    tree
+    tmux
+    jq
+    yq
+    unzip
+    zip
+    ncdu
+    build-essential
+    make
+    gcc
+    g++
+    python3
+    python3-pip
+    python3-venv
+    python3-dev
+    openssh-server
+    net-tools
+    dnsutils
+    iputils-ping
+    traceroute
+    mtr-tiny
+    nmap
+    tcpdump
+    lsof
+    socat
+    ufw
+    fail2ban
+    unattended-upgrades
+    update-notifier-common
+    landscape-common
+    chrony
+    smartmontools
+    lm-sensors
+    acl
+    rsync
+    bash-completion
+    avahi-daemon
+    snapd
+    ansible
+    plocate
+    samba
+  )
+
+  if [[ &quot;${INSTALL_COCKPIT}&quot; == &quot;true&quot; ]]; then
+    BASE_PACKAGES+=(cockpit cockpit-pcp)
+  fi
+
+  for pkg in &quot;${BASE_PACKAGES[@]}&quot;; do
+    install_if_available &quot;${pkg}&quot;
+  done
+
+  run systemctl enable --now ssh || true
+  run systemctl enable --now chrony || true
+  run systemctl enable --now fail2ban || true
+  run systemctl enable --now avahi-daemon || true
+  run systemctl enable --now snapd || true
+  if [[ &quot;${INSTALL_COCKPIT}&quot; == &quot;true&quot; ]]; then
+    run systemctl enable --now cockpit.socket || true
+  fi
+else
+  warn &quot;INSTALL_BASE_TOOLS=false, skipping base tools&quot;
+fi
+
+# -------------------------
+# Sensors
+# -------------------------
+section &quot;SETTING UP HARDWARE SENSOR DETECTION&quot;
+if command -v sensors-detect &gt;/dev/null 2&gt;&amp;1; then
+  log &quot;Running sensors-detect automatically&quot;
+  yes | sensors-detect --auto || true
+else
+  warn &quot;sensors-detect not available&quot;
+fi
+
+# -------------------------
+# SSH hardening
+# -------------------------
+section &quot;APPLYING BASIC SSH HARDENING&quot;
+mkdir -p /etc/ssh/sshd_config.d
+cat &gt;/etc/ssh/sshd_config.d/99-lw-homelab.conf &lt;&lt;&#x27;SSHCONF&#x27;
+PermitRootLogin no
+X11Forwarding no
+MaxAuthTries 4
+ClientAliveInterval 300
+ClientAliveCountMax 2
+SSHCONF
+log &quot;Created /etc/ssh/sshd_config.d/99-lw-homelab.conf&quot;
+run systemctl reload ssh || run systemctl reload sshd || true
+
+# -------------------------
+# Fail2Ban
+# -------------------------
+section &quot;CONFIGURING FAIL2BAN&quot;
+mkdir -p /etc/fail2ban/jail.d
+cat &gt;/etc/fail2ban/jail.d/sshd.local &lt;&lt;&#x27;F2B&#x27;
+[sshd]
+enabled = true
+port = ssh
+filter = sshd
+backend = systemd
+maxretry = 5
+findtime = 10m
+bantime = 1h
+F2B
+log &quot;Created /etc/fail2ban/jail.d/sshd.local&quot;
+run systemctl restart fail2ban || true
+
+# -------------------------
+# No sleep on lid close
+# -------------------------
+section &quot;DISABLING SLEEP WHEN LAPTOP LID IS CLOSED&quot;
+mkdir -p /etc/systemd/logind.conf.d
+cat &gt;/etc/systemd/logind.conf.d/99-lw-homelab-lid.conf &lt;&lt;&#x27;LIDCONF&#x27;
+[Login]
+HandleLidSwitch=ignore
+HandleLidSwitchExternalPower=ignore
+HandleLidSwitchDocked=ignore
+IdleAction=ignore
+LIDCONF
+log &quot;Created /etc/systemd/logind.conf.d/99-lw-homelab-lid.conf&quot;
+run systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target || true
+log &quot;Lid/sleep changes will be fully active after reboot.&quot;
+
+# -------------------------
+# Kernel modules/sysctl for Kubernetes
+# -------------------------
+section &quot;CONFIGURING KUBERNETES-FRIENDLY KERNEL SETTINGS&quot;
+cat &gt;/etc/modules-load.d/k8s.conf &lt;&lt;&#x27;MODULES&#x27;
+overlay
+br_netfilter
+MODULES
+log &quot;Created /etc/modules-load.d/k8s.conf&quot;
+modprobe overlay || true
+modprobe br_netfilter || true
+cat &gt;/etc/sysctl.d/99-lw-homelab-k8s.conf &lt;&lt;&#x27;SYSCTL&#x27;
+net.bridge.bridge-nf-call-iptables = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward = 1
+vm.swappiness = 10
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 1024
+SYSCTL
+log &quot;Created /etc/sysctl.d/99-lw-homelab-k8s.conf&quot;
+run sysctl --system || true
+
+# -------------------------
+# Static IP netplan
+# -------------------------
+section &quot;CONFIGURING STATIC IP WITH NETPLAN&quot;
+DEFAULT_IFACE=&quot;$(ip route show default | awk &#x27;{print $5; exit}&#x27;)&quot;
+if [[ -z &quot;${DEFAULT_IFACE}&quot; ]]; then
+  err &quot;Could not detect default network interface. Check: ip route&quot;
+  exit 1
+fi
+
+log &quot;Detected default interface: ${DEFAULT_IFACE}&quot;
+log &quot;Static IP to apply: ${STATIC_IP}&quot;
+log &quot;Gateway: ${GATEWAY_IP}&quot;
+log &quot;DNS: ${DNS_1}, ${DNS_2}&quot;
+
+mkdir -p /root/netplan-backup
+cp -a /etc/netplan/*.yaml /root/netplan-backup/ 2&gt;/dev/null || true
+log &quot;Backed up existing netplan YAML files to /root/netplan-backup&quot;
+
+NETPLAN_FILE=&quot;/etc/netplan/01-lw-homelab-static.yaml&quot;
+
+if [[ &quot;${DEFAULT_IFACE}&quot; == wl* ]]; then
+  warn &quot;Wi-Fi interface detected: ${DEFAULT_IFACE}&quot;
+  if [[ -z &quot;${WIFI_SSID}&quot; || -z &quot;${WIFI_PASSWORD}&quot; ]]; then
+    err &quot;Wi-Fi detected but WIFI_SSID/WIFI_PASSWORD are missing.&quot;
+    err &quot;Example: sudo env WIFI_SSID=&#x27;Bedroom&#x27; WIFI_PASSWORD=&#x27;password&#x27; bash bootstrap-homelab-full.sh&quot;
+    exit 1
+  fi
+
+  cat &gt;&quot;${NETPLAN_FILE}&quot; &lt;&lt;EOF_NETPLAN_WIFI
+network:
+  version: 2
+  renderer: networkd
+  wifis:
+    ${DEFAULT_IFACE}:
+      dhcp4: false
+      addresses:
+        - ${STATIC_IP}
+      routes:
+        - to: default
+          via: ${GATEWAY_IP}
+      nameservers:
+        addresses:
+          - ${DNS_1}
+          - ${DNS_2}
+      access-points:
+        &quot;${WIFI_SSID}&quot;:
+          password: &quot;${WIFI_PASSWORD}&quot;
+EOF_NETPLAN_WIFI
+else
+  cat &gt;&quot;${NETPLAN_FILE}&quot; &lt;&lt;EOF_NETPLAN_ETH
+network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    ${DEFAULT_IFACE}:
+      dhcp4: false
+      addresses:
+        - ${STATIC_IP}
+      routes:
+        - to: default
+          via: ${GATEWAY_IP}
+      nameservers:
+        addresses:
+          - ${DNS_1}
+          - ${DNS_2}
+EOF_NETPLAN_ETH
+fi
+
+chmod 600 &quot;${NETPLAN_FILE}&quot;
+log &quot;Created ${NETPLAN_FILE}&quot;
+
+if [[ &quot;${DISABLE_CLOUD_INIT_NETWORK}&quot; == &quot;true&quot; ]]; then
+  mkdir -p /root/netplan-disabled
+  if [[ -f /etc/netplan/50-cloud-init.yaml ]]; then
+    cp /etc/netplan/50-cloud-init.yaml /root/netplan-disabled/50-cloud-init.yaml.backup-$(date +%Y%m%d-%H%M%S) || true
+    mv /etc/netplan/50-cloud-init.yaml /etc/netplan/50-cloud-init.yaml.disabled || true
+    log &quot;Disabled /etc/netplan/50-cloud-init.yaml to avoid duplicate DHCP IP&quot;
+  fi
+  mkdir -p /etc/cloud/cloud.cfg.d
+  cat &gt;/etc/cloud/cloud.cfg.d/99-disable-network-config.cfg &lt;&lt;&#x27;CLOUDINIT&#x27;
+network: {config: disabled}
+CLOUDINIT
+  log &quot;Created /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg&quot;
+fi
+
+log &quot;Netplan file preview with password hidden:&quot;
+sed &#x27;s/password:.*/password: &quot;********&quot;/g&#x27; &quot;${NETPLAN_FILE}&quot;
+
+run netplan generate
+warn &quot;Applying netplan now. SSH may disconnect if you are connected remotely.&quot;
+run netplan apply
+sleep 3
+log &quot;Network after netplan apply:&quot;
+ip -br addr || true
+ip route || true
+
+# -------------------------
+# Firewall
+# -------------------------
+section &quot;CONFIGURING FIREWALL&quot;
+if [[ &quot;${ENABLE_UFW}&quot; == &quot;true&quot; ]]; then
+  run ufw default deny incoming
+  run ufw default allow outgoing
+
+  run ufw allow OpenSSH
+  run ufw allow 9090/tcp comment &#x27;Cockpit web console&#x27;
+  run ufw allow 80/tcp comment &#x27;HTTP&#x27;
+  run ufw allow 443/tcp comment &#x27;HTTPS&#x27;
+  run ufw allow 3000/tcp comment &#x27;Dev app / Grafana style port&#x27;
+  run ufw allow 5000/tcp comment &#x27;Flask app port&#x27;
+  run ufw allow 8000/tcp comment &#x27;Dev app port&#x27;
+  run ufw allow 8080/tcp comment &#x27;Dev app port&#x27;
+  run ufw allow &quot;${PORTAINER_PORT}/tcp&quot; comment &#x27;Portainer&#x27;
+  run ufw allow &quot;${HOMEPAGE_PORT}/tcp&quot; comment &#x27;Homepage dashboard&#x27;
+  run ufw allow &quot;${JELLYFIN_PORT}/tcp&quot; comment &#x27;Jellyfin media server&#x27;
+  run ufw allow &quot;${KAVITA_PORT}/tcp&quot; comment &#x27;Kavita reading server&#x27;
+  run ufw allow &quot;${UPTIME_KUMA_PORT}/tcp&quot; comment &#x27;Uptime Kuma monitoring&#x27;
+  run ufw allow Samba || true
+
+  run ufw allow 6443/tcp comment &#x27;K3s Kubernetes API&#x27;
+  run ufw allow 10250/tcp comment &#x27;Kubelet metrics&#x27;
+  run ufw allow 8472/udp comment &#x27;Flannel VXLAN for future multi-node K3s&#x27;
+  ufw allow from 10.42.0.0/16 comment &#x27;K3s pod network&#x27; || true
+  ufw allow from 10.43.0.0/16 comment &#x27;K3s service network&#x27; || true
+
+  run ufw --force enable
+  run ufw status verbose
+else
+  warn &quot;ENABLE_UFW=false, skipping firewall setup&quot;
+fi
+
+# -------------------------
+# Docker install
+# -------------------------
+if [[ &quot;${INSTALL_DOCKER}&quot; == &quot;true&quot; ]]; then
+  section &quot;INSTALLING DOCKER ENGINE AND DOCKER COMPOSE&quot;
+
+  for oldpkg in docker.io docker-doc docker-compose docker-compose-v2 podman-docker containerd runc; do
+    apt-get remove -y &quot;$oldpkg&quot; &gt;/dev/null 2&gt;&amp;1 || true
+  done
+
+  run install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+
+  cat &gt;/etc/apt/sources.list.d/docker.sources &lt;&lt;EOF_DOCKER
+Types: deb
+URIs: https://download.docker.com/linux/ubuntu
+Suites: ${UBUNTU_CODENAME_DETECTED}
+Components: stable
+Architectures: $(dpkg --print-architecture)
+Signed-By: /etc/apt/keyrings/docker.asc
+EOF_DOCKER
+
+  log &quot;Created /etc/apt/sources.list.d/docker.sources&quot;
+  run apt-get update -y
+  run env DEBIAN_FRONTEND=noninteractive apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  run systemctl enable --now docker
+
+  mkdir -p /etc/docker
+  cat &gt;/etc/docker/daemon.json &lt;&lt;&#x27;DOCKERDAEMON&#x27;
+{
+  &quot;log-driver&quot;: &quot;json-file&quot;,
+  &quot;log-opts&quot;: {
+    &quot;max-size&quot;: &quot;20m&quot;,
+    &quot;max-file&quot;: &quot;3&quot;
+  },
+  &quot;exec-opts&quot;: [&quot;native.cgroupdriver=systemd&quot;]
+}
+DOCKERDAEMON
+
+  log &quot;Created /etc/docker/daemon.json&quot;
+  run systemctl restart docker
+
+  if id &quot;${ADMIN_USER}&quot; &gt;/dev/null 2&gt;&amp;1; then
+    run usermod -aG docker &quot;${ADMIN_USER}&quot;
+    log &quot;Added ${ADMIN_USER} to docker group. This applies after logout/reboot.&quot;
+  fi
+
+  run docker --version
+  run docker compose version
+else
+  warn &quot;INSTALL_DOCKER=false, skipping Docker&quot;
+fi
+
+# -------------------------
+# Helm/k9s using snap
+# -------------------------
+section &quot;INSTALLING KUBERNETES CLI HELPERS&quot;
+if command -v snap &gt;/dev/null 2&gt;&amp;1; then
+  if [[ &quot;${INSTALL_HELM}&quot; == &quot;true&quot; ]]; then
+    snap install helm --classic || warn &quot;Helm snap install failed or already installed&quot;
+  fi
+  if [[ &quot;${INSTALL_K9S}&quot; == &quot;true&quot; ]]; then
+    snap install k9s || warn &quot;K9s snap install failed or already installed&quot;
+  fi
+else
+  warn &quot;snap not available, skipping helm/k9s&quot;
+fi
+
+# -------------------------
+# K3s install
+# -------------------------
+if [[ &quot;${INSTALL_K3S}&quot; == &quot;true&quot; ]]; then
+  section &quot;INSTALLING K3S KUBERNETES&quot;
+  log &quot;K3s channel: ${K3S_CHANNEL}&quot;
+  log &quot;K3s args: ${K3S_EXTRA_ARGS}&quot;
+  curl -sfL https://get.k3s.io -o /tmp/install-k3s.sh
+  chmod +x /tmp/install-k3s.sh
+  INSTALL_K3S_CHANNEL=&quot;${K3S_CHANNEL}&quot; INSTALL_K3S_EXEC=&quot;server ${K3S_EXTRA_ARGS}&quot; sh /tmp/install-k3s.sh
+  run systemctl enable --now k3s
+  log &quot;Waiting for K3s node to become ready&quot;
+  sleep 20
+
+  mkdir -p &quot;${ADMIN_HOME}/.kube&quot;
+  cp /etc/rancher/k3s/k3s.yaml &quot;${ADMIN_HOME}/.kube/config&quot;
+  sed -i &quot;s/127.0.0.1/${NODE_IP}/g&quot; &quot;${ADMIN_HOME}/.kube/config&quot;
+  chown -R &quot;${ADMIN_USER}:${ADMIN_USER}&quot; &quot;${ADMIN_HOME}/.kube&quot; || true
+  chmod 600 &quot;${ADMIN_HOME}/.kube/config&quot;
+  log &quot;Created kubeconfig for ${ADMIN_USER}: ${ADMIN_HOME}/.kube/config&quot;
+
+  if [[ -f &quot;${ADMIN_HOME}/.bashrc&quot; ]]; then
+    grep -q &#x27;KUBECONFIG=$HOME/.kube/config&#x27; &quot;${ADMIN_HOME}/.bashrc&quot; || echo &#x27;export KUBECONFIG=$HOME/.kube/config&#x27; &gt;&gt;&quot;${ADMIN_HOME}/.bashrc&quot;
+    grep -q &#x27;alias k=kubectl&#x27; &quot;${ADMIN_HOME}/.bashrc&quot; || echo &#x27;alias k=kubectl&#x27; &gt;&gt;&quot;${ADMIN_HOME}/.bashrc&quot;
+  fi
+
+  export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+  run kubectl get nodes -o wide || true
+  run kubectl get pods -A || true
+else
+  warn &quot;INSTALL_K3S=false, skipping K3s&quot;
+fi
+
+# -------------------------
+# Homelab folder structure
+# -------------------------
+section &quot;CREATING HOMELAB FOLDER STRUCTURE&quot;
+HOMELAB_DIRS=(
+  /opt/homelab
+  /opt/homelab/apps
+  /opt/homelab/compose
+  /opt/homelab/k8s
+  /opt/homelab/k8s/manifests
+  /opt/homelab/k8s/helm-values
+  /opt/homelab/scripts
+  /opt/homelab/backups
+  /opt/homelab/logs
+  /opt/homelab/configs
+  /srv/docker-data
+  /srv/k3s-storage
+  /srv/backups
+  /srv/shared
+  &quot;${STORAGE_MOUNT}&quot;
+)
+for dir in &quot;${HOMELAB_DIRS[@]}&quot;; do
+  mkdir -p &quot;$dir&quot;
+  log &quot;Created/verified folder: $dir&quot;
+done
+chown -R &quot;${ADMIN_USER}:${ADMIN_USER}&quot; /opt/homelab /srv/docker-data /srv/k3s-storage /srv/backups /srv/shared &quot;${STORAGE_MOUNT}&quot; || true
+log &quot;Ownership applied to homelab folders for user: ${ADMIN_USER}&quot;
+
+# -------------------------
+# Optional HDD wipe/format/mount
+# -------------------------
+section &quot;STORAGE SETUP&quot;
+if [[ &quot;${CONFIGURE_STORAGE}&quot; == &quot;true&quot; ]]; then
+  warn &quot;CONFIGURE_STORAGE=true&quot;
+  if [[ &quot;${WIPE_STORAGE}&quot; != &quot;true&quot; ]]; then
+    warn &quot;WIPE_STORAGE is not true, so the script will not wipe ${STORAGE_DISK}.&quot;
+    warn &quot;To wipe/format storage, run with CONFIGURE_STORAGE=true WIPE_STORAGE=true STORAGE_DISK=/dev/sdb&quot;
+  else
+    warn &quot;DANGEROUS MODE: WIPE_STORAGE=true. This will erase ${STORAGE_DISK}.&quot;
+
+    ROOT_SRC=&quot;$(findmnt -n -o SOURCE / | sed &#x27;s/[0-9]*$//&#x27; | sed &#x27;s/p$//&#x27;)&quot;
+    if [[ &quot;${STORAGE_DISK}&quot; == &quot;${ROOT_SRC}&quot; || &quot;${STORAGE_DISK}&quot; == &quot;/dev/sda&quot; ]]; then
+      err &quot;Refusing to wipe ${STORAGE_DISK}. It looks like the OS/root disk.&quot;
+      exit 1
+    fi
+
+    if [[ ! -b &quot;${STORAGE_DISK}&quot; ]]; then
+      err &quot;Storage disk ${STORAGE_DISK} not found. Run: lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS,MODEL&quot;
+      exit 1
+    fi
+
+    log &quot;Current disk layout before wipe:&quot;
+    lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS,MODEL &quot;${STORAGE_DISK}&quot; || true
+
+    for part in ${STORAGE_DISK}?*; do
+      [[ -e &quot;$part&quot; ]] &amp;&amp; umount &quot;$part&quot; 2&gt;/dev/null || true
+    done
+
+    run wipefs -a &quot;${STORAGE_DISK}&quot;
+    run parted &quot;${STORAGE_DISK}&quot; --script mklabel gpt
+    run parted &quot;${STORAGE_DISK}&quot; --script mkpart primary ext4 0% 100%
+    run partprobe &quot;${STORAGE_DISK}&quot;
+    sleep 3
+
+    if [[ ! -b &quot;${STORAGE_PARTITION}&quot; ]]; then
+      STORAGE_PARTITION=&quot;$(lsblk -ln -o NAME &quot;${STORAGE_DISK}&quot; | awk &#x27;NR==2 {print &quot;/dev/&quot;$1}&#x27;)&quot;
+    fi
+
+    log &quot;Formatting ${STORAGE_PARTITION} as ext4 label ${STORAGE_LABEL}&quot;
+    run mkfs.ext4 -F -L &quot;${STORAGE_LABEL}&quot; &quot;${STORAGE_PARTITION}&quot;
+    run tune2fs -m &quot;${STORAGE_RESERVED_PERCENT}&quot; &quot;${STORAGE_PARTITION}&quot;
+
+    mkdir -p &quot;${STORAGE_MOUNT}&quot;
+    STORAGE_UUID=&quot;$(blkid -s UUID -o value &quot;${STORAGE_PARTITION}&quot;)&quot;
+    cp /etc/fstab /etc/fstab.backup-before-storage-$(date +%Y%m%d-%H%M%S)
+    grep -v &quot; ${STORAGE_MOUNT} &quot; /etc/fstab | grep -v &quot;${STORAGE_UUID}&quot; &gt; /tmp/fstab.lw || true
+    echo &quot;UUID=${STORAGE_UUID} ${STORAGE_MOUNT} ext4 defaults,nofail,x-systemd.device-timeout=10 0 2&quot; &gt;&gt; /tmp/fstab.lw
+    cp /tmp/fstab.lw /etc/fstab
+    run systemctl daemon-reload
+    run mount -a
+    chown -R &quot;${ADMIN_USER}:${ADMIN_USER}&quot; &quot;${STORAGE_MOUNT}&quot; || true
+  fi
+else
+  log &quot;CONFIGURE_STORAGE=false, not wiping or formatting any disk. Using/creating ${STORAGE_MOUNT}.&quot;
+fi
+
+if [[ &quot;${CREATE_STORAGE_FOLDERS}&quot; == &quot;true&quot; ]]; then
+  section &quot;CREATING STORAGE FOLDERS&quot;
+  mkdir -p &quot;${STORAGE_MOUNT}/&quot;{Backups,Books,Downloads,ISO,Movies,Projects,Shared,Photos}
+  mkdir -p &quot;${STORAGE_MOUNT}/Books/&quot;{Ebooks,Comics,PDFs}
+  mkdir -p &quot;${STORAGE_MOUNT}/appdata/&quot;{homepage,jellyfin,kavita,uptime-kuma}
+  mkdir -p &quot;${STORAGE_MOUNT}/appdata/jellyfin/&quot;{config,cache}
+  chown -R &quot;${ADMIN_USER}:${ADMIN_USER}&quot; &quot;${STORAGE_MOUNT}&quot; || true
+  tree -L 3 &quot;${STORAGE_MOUNT}&quot; || true
+fi
+
+# -------------------------
+# Samba share
+# -------------------------
+if [[ &quot;${INSTALL_SAMBA}&quot; == &quot;true&quot; ]]; then
+  section &quot;CONFIGURING SAMBA WINDOWS SHARE&quot;
+  install_if_available samba
+  run systemctl enable --now smbd || true
+  cp /etc/samba/smb.conf /etc/samba/smb.conf.backup-before-lw-share-$(date +%Y%m%d-%H%M%S) || true
+
+  # Remove old generated share block if present.
+  sed -i &#x27;/# LW_HOMELAB_SHARE_START/,/# LW_HOMELAB_SHARE_END/d&#x27; /etc/samba/smb.conf
+
+  cat &gt;&gt;/etc/samba/smb.conf &lt;&lt;EOF_SAMBA
+
+# LW_HOMELAB_SHARE_START
+[${SAMBA_SHARE_NAME}]
+   path = ${STORAGE_MOUNT}
+   browseable = yes
+   read only = no
+   writable = yes
+   valid users = ${ADMIN_USER}
+   force user = ${ADMIN_USER}
+   force group = ${ADMIN_USER}
+   create mask = 0664
+   directory mask = 0775
+# LW_HOMELAB_SHARE_END
+EOF_SAMBA
+
+  if [[ -n &quot;${SAMBA_PASSWORD}&quot; ]]; then
+    log &quot;Setting Samba password for ${ADMIN_USER} from SAMBA_PASSWORD environment variable&quot;
+    printf &#x27;%s\n%s\n&#x27; &quot;${SAMBA_PASSWORD}&quot; &quot;${SAMBA_PASSWORD}&quot; | smbpasswd -s -a &quot;${ADMIN_USER}&quot;
+    smbpasswd -e &quot;${ADMIN_USER}&quot;
+  else
+    warn &quot;SAMBA_PASSWORD not provided. Share is configured, but you may need to run: sudo smbpasswd -a ${ADMIN_USER}&quot;
+  fi
+
+  run testparm -s || true
+  run systemctl restart smbd
+  run systemctl is-active smbd || true
+fi
+
+# -------------------------
+# Portainer
+# -------------------------
+if [[ &quot;${INSTALL_PORTAINER}&quot; == &quot;true&quot; ]]; then
+  section &quot;INSTALLING PORTAINER&quot;
+  run docker volume create portainer_data
+  docker rm -f portainer &gt;/dev/null 2&gt;&amp;1 || true
+  run docker run -d \
+    --name portainer \
+    --restart=always \
+    -p &quot;${PORTAINER_PORT}:9443&quot; \
+    -v /var/run/docker.sock:/var/run/docker.sock \
+    -v portainer_data:/data \
+    portainer/portainer-ce:latest
+fi
+
+# -------------------------
+# Homepage/Jellyfin/Kavita/Uptime Kuma Docker Compose stack
+# -------------------------
+if [[ &quot;${INSTALL_MEDIA_STACK}&quot; == &quot;true&quot; ]]; then
+  section &quot;CREATING MEDIA AND PERSONAL CLOUD DOCKER STACK&quot;
+  mkdir -p &quot;${MEDIA_STACK_DIR}&quot;
+  chown -R &quot;${ADMIN_USER}:${ADMIN_USER}&quot; &quot;${COMPOSE_ROOT}&quot; || true
+
+  cat &gt;&quot;${MEDIA_STACK_DIR}/docker-compose.yml&quot; &lt;&lt;EOF_COMPOSE
+services:
+  homepage:
+    image: ghcr.io/gethomepage/homepage:latest
+    container_name: homepage
+    restart: unless-stopped
+    ports:
+      - &quot;${HOMEPAGE_PORT}:3000&quot;
+    environment:
+      HOMEPAGE_ALLOWED_HOSTS: &quot;${NODE_IP}:${HOMEPAGE_PORT},${HOSTNAME}:${HOMEPAGE_PORT},localhost:${HOMEPAGE_PORT}&quot;
+      PUID: &quot;${ADMIN_UID}&quot;
+      PGID: &quot;${ADMIN_GID}&quot;
+    volumes:
+      - ${STORAGE_MOUNT}/appdata/homepage:/app/config
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+  jellyfin:
+    image: jellyfin/jellyfin:latest
+    container_name: jellyfin
+    restart: unless-stopped
+    ports:
+      - &quot;${JELLYFIN_PORT}:8096&quot;
+    volumes:
+      - ${STORAGE_MOUNT}/appdata/jellyfin/config:/config
+      - ${STORAGE_MOUNT}/appdata/jellyfin/cache:/cache
+      - ${STORAGE_MOUNT}/Movies:/media/movies
+    environment:
+      TZ: &quot;${TIMEZONE}&quot;
+
+  kavita:
+    image: jvmilazz0/kavita:latest
+    container_name: kavita
+    restart: unless-stopped
+    ports:
+      - &quot;${KAVITA_PORT}:5000&quot;
+    volumes:
+      - ${STORAGE_MOUNT}/Books/Ebooks:/books
+      - ${STORAGE_MOUNT}/Books/Comics:/comics
+      - ${STORAGE_MOUNT}/Books/PDFs:/pdfs
+      - ${STORAGE_MOUNT}/appdata/kavita:/kavita/config
+    environment:
+      TZ: &quot;${TIMEZONE}&quot;
+EOF_COMPOSE
+
+  if [[ &quot;${INSTALL_UPTIME_KUMA}&quot; == &quot;true&quot; ]]; then
+    cat &gt;&gt;&quot;${MEDIA_STACK_DIR}/docker-compose.yml&quot; &lt;&lt;EOF_COMPOSE_UPTIME
+
+  uptime-kuma:
+    image: louislam/uptime-kuma:latest
+    container_name: uptime-kuma
+    restart: unless-stopped
+    ports:
+      - &quot;${UPTIME_KUMA_PORT}:3001&quot;
+    volumes:
+      - ${STORAGE_MOUNT}/appdata/uptime-kuma:/app/data
+EOF_COMPOSE_UPTIME
+  fi
+
+  log &quot;Created ${MEDIA_STACK_DIR}/docker-compose.yml&quot;
+
+  section &quot;CREATING HOMEPAGE DASHBOARD CONFIG&quot;
+  mkdir -p &quot;${STORAGE_MOUNT}/appdata/homepage&quot;
+
+  cat &gt;&quot;${STORAGE_MOUNT}/appdata/homepage/settings.yaml&quot; &lt;&lt;EOF_HOME_SETTINGS
+title: Mr Walia Homelab
+theme: dark
+color: slate
+headerStyle: boxed
+statusStyle: dot
+
+layout:
+  Media:
+    style: row
+    columns: 2
+  Reading:
+    style: row
+    columns: 2
+  Server:
+    style: row
+    columns: 3
+EOF_HOME_SETTINGS
+
+  cat &gt;&quot;${STORAGE_MOUNT}/appdata/homepage/services.yaml&quot; &lt;&lt;EOF_HOME_SERVICES
+- Media:
+    - WaliaFlix Jellyfin:
+        href: http://${NODE_IP}:${JELLYFIN_PORT}
+        description: Personal Netflix for movies and shows
+        icon: jellyfin.png
+
+- Reading:
+    - Kavita:
+        href: http://${NODE_IP}:${KAVITA_PORT}
+        description: Personal book, PDF, comic and manga reader
+        icon: kavita.png
+
+- Server:
+    - Portainer:
+        href: https://${NODE_IP}:${PORTAINER_PORT}
+        description: Docker control panel
+        icon: portainer.png
+
+    - Cockpit:
+        href: https://${NODE_IP}:9090
+        description: Ubuntu server web console
+        icon: cockpit.png
+
+    - Storage:
+        href: file://${NODE_IP}/${SAMBA_SHARE_NAME}
+        description: HDD storage and Samba share
+        icon: mdi-harddisk
+EOF_HOME_SERVICES
+
+  if [[ &quot;${INSTALL_UPTIME_KUMA}&quot; == &quot;true&quot; ]]; then
+    cat &gt;&gt;&quot;${STORAGE_MOUNT}/appdata/homepage/services.yaml&quot; &lt;&lt;EOF_HOME_UPTIME
+
+    - Uptime Kuma:
+        href: http://${NODE_IP}:${UPTIME_KUMA_PORT}
+        description: Service uptime monitoring
+        icon: uptime-kuma.png
+EOF_HOME_UPTIME
+  fi
+
+  cat &gt;&quot;${STORAGE_MOUNT}/appdata/homepage/bookmarks.yaml&quot; &lt;&lt;EOF_HOME_BOOKMARKS
+- DevOps:
+    - GitHub:
+        - abbr: GH
+          href: https://github.com/lakshaywalia666
+    - Docker Hub:
+        - abbr: DH
+          href: https://hub.docker.com/u/lakshaywalia666
+
+- Homelab:
+    - Storage Share:
+        - abbr: HDD
+          href: file://${NODE_IP}/${SAMBA_SHARE_NAME}
+EOF_HOME_BOOKMARKS
+
+  cat &gt;&quot;${STORAGE_MOUNT}/appdata/homepage/widgets.yaml&quot; &lt;&lt;&#x27;EOF_HOME_WIDGETS&#x27;
+- resources:
+    cpu: true
+    memory: true
+    disk: /
+    uptime: true
+
+- search:
+    provider: duckduckgo
+    target: _blank
+EOF_HOME_WIDGETS
+
+  touch &quot;${STORAGE_MOUNT}/appdata/homepage/custom.css&quot; &quot;${STORAGE_MOUNT}/appdata/homepage/custom.js&quot;
+  chown -R &quot;${ADMIN_USER}:${ADMIN_USER}&quot; &quot;${STORAGE_MOUNT}/appdata&quot;
+
+  section &quot;STARTING MEDIA STACK&quot;
+  cd &quot;${MEDIA_STACK_DIR}&quot;
+  run docker compose pull
+  run docker compose up -d
+  run docker compose ps
+fi
+
+# -------------------------
+# Helper commands
+# -------------------------
+section &quot;CREATING HELPER COMMANDS&quot;
+cat &gt;/usr/local/bin/homelab-info &lt;&lt;&#x27;HOMELABINFO&#x27;
+#!/usr/bin/env bash
+MAIN_IP=$(hostname -I | awk &#x27;{print $1}&#x27;)
+echo &quot;==============================&quot;
+echo &quot;       LW HOMELAB INFO&quot;
+echo &quot;==============================&quot;
+echo &quot;Date: $(date)&quot;
+echo &quot;Hostname: $(hostname)&quot;
+echo
+
+echo &quot;IP addresses:&quot;
+ip -br addr || true
+echo
+
+echo &quot;Default route:&quot;
+ip route | grep default || true
+echo
+
+echo &quot;CPU:&quot;
+lscpu | grep -E &#x27;Model name|CPU\(s\)|Thread|Core|Socket&#x27; || true
+echo
+
+echo &quot;Memory:&quot;
+free -h || true
+echo
+
+echo &quot;Disk:&quot;
+df -h / /srv/storage 2&gt;/dev/null || df -h /
+echo
+
+echo &quot;Temperatures:&quot;
+sensors 2&gt;/dev/null | head -30 || echo &quot;sensors not available&quot;
+echo
+
+echo &quot;Services:&quot;
+for svc in ssh cockpit.socket docker k3s fail2ban chrony smbd; do
+  printf &#x27;%-18s&#x27; &quot;$svc&quot;
+  systemctl is-active &quot;$svc&quot; 2&gt;/dev/null || true
+done
+
+echo
+
+echo &quot;Docker containers:&quot;
+docker ps --format &quot;table {{.Names}}\t{{.Status}}\t{{.Ports}}&quot; 2&gt;/dev/null || true
+echo
+
+echo &quot;Kubernetes:&quot;
+kubectl get nodes -o wide 2&gt;/dev/null || echo &quot;kubectl/K3s not ready&quot;
+kubectl get pods -A 2&gt;/dev/null || true
+echo
+
+echo &quot;Useful URLs:&quot;
+echo &quot;Homepage:   http://${MAIN_IP}:3001&quot;
+echo &quot;Jellyfin:   http://${MAIN_IP}:8096&quot;
+echo &quot;Kavita:     http://${MAIN_IP}:5001&quot;
+echo &quot;Portainer:  https://${MAIN_IP}:9443&quot;
+echo &quot;Cockpit:    https://${MAIN_IP}:9090&quot;
+echo &quot;Samba:      \\\\${MAIN_IP}\\HomelabStorage&quot;
+echo
+
+echo &quot;Bootstrap logs: /var/log/lw-homelab-bootstrap/latest.log&quot;
+HOMELABINFO
+chmod +x /usr/local/bin/homelab-info
+log &quot;Created /usr/local/bin/homelab-info&quot;
+
+cat &gt;/usr/local/bin/update-homelab &lt;&lt;&#x27;UPDATEHOMELAB&#x27;
+#!/usr/bin/env bash
+set -Eeuo pipefail
+LOG_DIR=&quot;/var/log/lw-homelab-bootstrap&quot;
+mkdir -p &quot;$LOG_DIR&quot;
+LOG_FILE=&quot;$LOG_DIR/update-$(date +%Y%m%d-%H%M%S).log&quot;
+exec &gt; &gt;(tee -a &quot;$LOG_FILE&quot;) 2&gt;&amp;1
+
+echo &quot;Starting update at $(date)&quot;
+sudo apt-get update -y
+sudo DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
+sudo apt-get autoremove -y
+sudo apt-get autoclean -y
+
+echo
+if command -v docker &gt;/dev/null 2&gt;&amp;1; then
+  echo &quot;Docker disk usage:&quot;
+  docker system df || true
+fi
+
+echo
+if command -v kubectl &gt;/dev/null 2&gt;&amp;1; then
+  echo &quot;K3s node status:&quot;
+  kubectl get nodes -o wide || true
+fi
+
+echo &quot;Update complete at $(date)&quot;
+echo &quot;Log saved at: $LOG_FILE&quot;
+UPDATEHOMELAB
+chmod +x /usr/local/bin/update-homelab
+log &quot;Created /usr/local/bin/update-homelab&quot;
+
+cat &gt;/usr/local/bin/homelab-logs &lt;&lt;&#x27;HOMELABLOGS&#x27;
+#!/usr/bin/env bash
+LOG_FILE=&quot;/var/log/lw-homelab-bootstrap/latest.log&quot;
+if [[ -f &quot;$LOG_FILE&quot; ]]; then
+  less &quot;$LOG_FILE&quot;
+else
+  echo &quot;No bootstrap log found at $LOG_FILE&quot;
+fi
+HOMELABLOGS
+chmod +x /usr/local/bin/homelab-logs
+log &quot;Created /usr/local/bin/homelab-logs&quot;
+
+cat &gt;/usr/local/bin/media-stack &lt;&lt;EOF_MEDIASTACK
+#!/usr/bin/env bash
+cd &quot;${MEDIA_STACK_DIR}&quot;
+sudo docker compose &quot;\$@&quot;
+EOF_MEDIASTACK
+chmod +x /usr/local/bin/media-stack
+log &quot;Created /usr/local/bin/media-stack&quot;
+
+cat &gt;/usr/local/bin/storage-info &lt;&lt;EOF_STORAGEINFO
+#!/usr/bin/env bash
+echo &quot;Storage mount: ${STORAGE_MOUNT}&quot;
+df -h &quot;${STORAGE_MOUNT}&quot; || true
+echo
+findmnt &quot;${STORAGE_MOUNT}&quot; || true
+echo
+ls -lah &quot;${STORAGE_MOUNT}&quot; || true
+EOF_STORAGEINFO
+chmod +x /usr/local/bin/storage-info
+log &quot;Created /usr/local/bin/storage-info&quot;
+
+# -------------------------
+# Aliases
+# -------------------------
+section &quot;CREATING USEFUL SHELL ALIASES&quot;
+cat &gt;/etc/profile.d/lw-homelab-aliases.sh &lt;&lt;&#x27;ALIASES&#x27;
+alias hlinfo=&#x27;homelab-info&#x27;
+alias hllogs=&#x27;homelab-logs&#x27;
+alias storageinfo=&#x27;storage-info&#x27;
+alias media=&#x27;media-stack&#x27;
+alias ll=&#x27;ls -lah&#x27;
+alias ports=&#x27;sudo ss -tulpn&#x27;
+alias dps=&#x27;docker ps --format &quot;table {{.Names}}\t{{.Status}}\t{{.Ports}}&quot;&#x27;
+alias dcu=&#x27;docker compose up -d&#x27;
+alias dcd=&#x27;docker compose down&#x27;
+alias k=&#x27;kubectl&#x27;
+alias kgp=&#x27;kubectl get pods -A -o wide&#x27;
+alias kgs=&#x27;kubectl get svc -A -o wide&#x27;
+alias kgn=&#x27;kubectl get nodes -o wide&#x27;
+export KUBECONFIG=&quot;$HOME/.kube/config&quot;
+ALIASES
+chmod 644 /etc/profile.d/lw-homelab-aliases.sh
+log &quot;Created /etc/profile.d/lw-homelab-aliases.sh&quot;
+
+# Home symlink to storage
+if [[ -d &quot;${ADMIN_HOME}&quot; ]]; then
+  ln -sfn &quot;${STORAGE_MOUNT}&quot; &quot;${ADMIN_HOME}/storage&quot;
+  chown -h &quot;${ADMIN_USER}:${ADMIN_USER}&quot; &quot;${ADMIN_HOME}/storage&quot; || true
+  log &quot;Created ${ADMIN_HOME}/storage symlink&quot;
+fi
+
+# -------------------------
+# MOTD welcome message
+# -------------------------
+section &quot;CREATING LOGIN WELCOME MESSAGE FOR MR WALIA&quot;
+cat &gt;/etc/update-motd.d/00-mr-walia-welcome &lt;&lt;&#x27;MOTD&#x27;
+#!/usr/bin/env bash
+MAIN_IP=$(hostname -I | awk &#x27;{print $1}&#x27;)
+CPU_MODEL=$(lscpu 2&gt;/dev/null | sed -n &#x27;s/Model name:[[:space:]]*//p&#x27; | head -1 | xargs)
+CPU_CORES=$(nproc 2&gt;/dev/null || echo unknown)
+RAM_TOTAL=$(free -h 2&gt;/dev/null | awk &#x27;/Mem:/ {print $2}&#x27;)
+RAM_USED=$(free -h 2&gt;/dev/null | awk &#x27;/Mem:/ {print $3}&#x27;)
+DISK_ROOT=$(df -h / 2&gt;/dev/null | awk &#x27;NR==2 {print $3 &quot; used / &quot; $2 &quot; total (&quot; $5 &quot;)&quot;}&#x27;)
+DISK_STORAGE=$(df -h /srv/storage 2&gt;/dev/null | awk &#x27;NR==2 {print $3 &quot; used / &quot; $2 &quot; total (&quot; $5 &quot;)&quot;}&#x27;)
+TEMP=$(sensors 2&gt;/dev/null | awk &#x27;/Package id 0|Tctl|temp1/ {print $0; exit}&#x27;)
+DOCKER_STATE=$(systemctl is-active docker 2&gt;/dev/null || echo &quot;not installed&quot;)
+K3S_STATE=$(systemctl is-active k3s 2&gt;/dev/null || echo &quot;not installed&quot;)
+COCKPIT_STATE=$(systemctl is-active cockpit.socket 2&gt;/dev/null || echo &quot;not active&quot;)
+SMB_STATE=$(systemctl is-active smbd 2&gt;/dev/null || echo &quot;not active&quot;)
+LAST_LOG=&quot;/var/log/lw-homelab-bootstrap/latest.log&quot;
+
+echo &quot;&quot;
+echo &quot;╔══════════════════════════════════════════════════════════════╗&quot;
+echo &quot;║                   Hello Mr Walia 👋                         ║&quot;
+echo &quot;║              Welcome to your DevOps Homelab                 ║&quot;
+echo &quot;╚══════════════════════════════════════════════════════════════╝&quot;
+echo &quot; Date/Time       : $(date &#x27;+%A, %d %B %Y - %I:%M:%S %p %Z&#x27;)&quot;
+echo &quot; Hostname        : $(hostname)&quot;
+echo &quot; Main IP         : ${MAIN_IP:-not detected}&quot;
+echo &quot; Uptime          : $(uptime -p 2&gt;/dev/null)&quot;
+echo &quot; CPU             : ${CPU_MODEL:-unknown}&quot;
+echo &quot; CPU Cores       : ${CPU_CORES}&quot;
+echo &quot; RAM             : ${RAM_USED:-?} used / ${RAM_TOTAL:-?} total&quot;
+echo &quot; Root Disk       : ${DISK_ROOT:-unknown}&quot;
+echo &quot; Storage Disk    : ${DISK_STORAGE:-not mounted}&quot;
+if [[ -n &quot;${TEMP}&quot; ]]; then echo &quot; Temperature     : ${TEMP}&quot;; fi
+echo &quot; Docker          : ${DOCKER_STATE}&quot;
+echo &quot; K3s Kubernetes  : ${K3S_STATE}&quot;
+echo &quot; Cockpit         : ${COCKPIT_STATE}&quot;
+echo &quot; Samba           : ${SMB_STATE}&quot;
+echo &quot; Homepage        : http://${MAIN_IP:-SERVER-IP}:3001&quot;
+echo &quot; Jellyfin        : http://${MAIN_IP:-SERVER-IP}:8096&quot;
+echo &quot; Kavita          : http://${MAIN_IP:-SERVER-IP}:5001&quot;
+echo &quot; Portainer       : https://${MAIN_IP:-SERVER-IP}:9443&quot;
+echo &quot; Cockpit URL     : https://${MAIN_IP:-SERVER-IP}:9090&quot;
+echo &quot; Bootstrap Log   : ${LAST_LOG}&quot;
+echo &quot; Quick Commands  : hlinfo | hllogs | storageinfo | media ps | kgn | kgp | dps | ports&quot;
+echo &quot;&quot;
+MOTD
+chmod +x /etc/update-motd.d/00-mr-walia-welcome
+log &quot;Created /etc/update-motd.d/00-mr-walia-welcome&quot;
+
+if [[ -f /etc/update-motd.d/10-help-text ]]; then chmod -x /etc/update-motd.d/10-help-text || true; fi
+if [[ -f /etc/update-motd.d/50-motd-news ]]; then chmod -x /etc/update-motd.d/50-motd-news || true; fi
+
+# -------------------------
+# Automatic security updates
+# -------------------------
+section &quot;ENABLING AUTOMATIC SECURITY UPDATES&quot;
+cat &gt;/etc/apt/apt.conf.d/20auto-upgrades &lt;&lt;&#x27;AUTOUPGRADES&#x27;
+APT::Periodic::Update-Package-Lists &quot;1&quot;;
+APT::Periodic::Unattended-Upgrade &quot;1&quot;;
+APT::Periodic::AutocleanInterval &quot;7&quot;;
+AUTOUPGRADES
+log &quot;Created /etc/apt/apt.conf.d/20auto-upgrades&quot;
+run systemctl enable --now unattended-upgrades || true
+
+# -------------------------
+# Final checks
+# -------------------------
+section &quot;FINAL SYSTEM STATUS&quot;
+print_system_report
+
+section &quot;SERVICE STATUS&quot;
+for svc in ssh cockpit.socket docker k3s fail2ban chrony smbd; do
+  echo
+  echo &quot;--- ${svc} ---&quot;
+  systemctl status &quot;$svc&quot; --no-pager -l || true
+done
+
+section &quot;FINAL DEVOPS TOOL VERSIONS&quot;
+git --version || true
+python3 --version || true
+ansible --version | head -3 || true
+docker --version || true
+docker compose version || true
+kubectl version --client=true 2&gt;/dev/null || true
+helm version 2&gt;/dev/null || true
+k9s version 2&gt;/dev/null || true
+smbd --version || true
+
+section &quot;FINAL KUBERNETES CHECK&quot;
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+kubectl get nodes -o wide 2&gt;/dev/null || true
+kubectl get pods -A 2&gt;/dev/null || true
+kubectl get svc -A 2&gt;/dev/null || true
+
+section &quot;FINAL DOCKER APP CHECK&quot;
+docker ps --format &quot;table {{.Names}}\t{{.Status}}\t{{.Ports}}&quot; || true
+
+section &quot;FINAL STORAGE CHECK&quot;
+findmnt &quot;${STORAGE_MOUNT}&quot; || true
+df -h &quot;${STORAGE_MOUNT}&quot; || true
+ls -lah &quot;${STORAGE_MOUNT}&quot; || true
+
+section &quot;CLEANUP&quot;
+run apt-get autoremove -y
+run apt-get autoclean -y
+
+section &quot;BOOTSTRAP COMPLETE&quot;
+echo &quot;Hello Mr Walia, your massive homelab setup is complete.&quot;
+echo &quot;Static IP        : ${NODE_IP}&quot;
+echo &quot;SSH              : ssh ${ADMIN_USER}@${NODE_IP}&quot;
+echo &quot;Homepage UI      : http://${NODE_IP}:${HOMEPAGE_PORT}&quot;
+echo &quot;Jellyfin         : http://${NODE_IP}:${JELLYFIN_PORT}&quot;
+echo &quot;Kavita           : http://${NODE_IP}:${KAVITA_PORT}&quot;
+echo &quot;Portainer        : https://${NODE_IP}:${PORTAINER_PORT}&quot;
+echo &quot;Cockpit          : https://${NODE_IP}:9090&quot;
+echo &quot;Samba Storage    : \\\\${NODE_IP}\\${SAMBA_SHARE_NAME}&quot;
+echo &quot;Storage path     : ${STORAGE_MOUNT}&quot;
+echo &quot;K3s kubeconfig   : ${ADMIN_HOME}/.kube/config&quot;
+echo &quot;Compose path     : ${MEDIA_STACK_DIR}&quot;
+echo &quot;Main log file    : ${LOG_FILE}&quot;
+echo &quot;Latest log file  : ${LOG_DIR}/latest.log&quot;
+echo &quot;View logs later  : homelab-logs&quot;
+echo &quot;System summary   : homelab-info&quot;
+echo
+
+if [[ -f /var/run/reboot-required ]]; then
+  warn &quot;Ubuntu says reboot is required.&quot;
+fi
+
+if [[ &quot;${AUTO_REBOOT}&quot; == &quot;true&quot; ]]; then
+  warn &quot;Rebooting now. The full setup log is saved at: ${LOG_FILE}&quot;
+  sleep 8
+  reboot
+else
+  warn &quot;AUTO_REBOOT=false, not rebooting. Reboot manually with: sudo reboot&quot;
+fi
+</pre>
