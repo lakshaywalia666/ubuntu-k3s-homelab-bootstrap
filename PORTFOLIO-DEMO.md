@@ -1,7 +1,3 @@
-# Ubuntu Homelab Bootstrap: portfolio demonstration
+# Demo scope
 
-Reviewable Ubuntu, Docker and K3s installation automation.
-
-These images contain the cleaned application source, without production databases or private configuration. They are stored in a private Docker Hub repository. Runtime secrets are supplied by the local demo launcher.
-
-- `lakshaywalia666/portfolio-demos:ubuntu-homelab-bootstrap-source-20261010-1`
+The demo is a static walkthrough of the supplied bootstrap source. It does not provision a host or demonstrate a running cluster. Build `Dockerfile.demo` from this public repository; private registry access is not required.

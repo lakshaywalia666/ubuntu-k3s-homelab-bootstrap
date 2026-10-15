@@ -21,8 +21,8 @@ set -Eeuo pipefail
 HOSTNAME="${HOSTNAME:-homelabs}"
 TIMEZONE="${TIMEZONE:-Asia/Kolkata}"
 
-STATIC_IP="${STATIC_IP:-192.0.2.18/24}"
-GATEWAY_IP="${GATEWAY_IP:-192.0.2.1}"
+STATIC_IP="${STATIC_IP:?Set STATIC_IP for your own lab, including CIDR}"
+GATEWAY_IP="${GATEWAY_IP:?Set GATEWAY_IP for your own lab}"
 DNS_1="${DNS_1:-1.1.1.1}"
 DNS_2="${DNS_2:-8.8.8.8}"
 NODE_IP="${STATIC_IP%%/*}"
